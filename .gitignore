@@ -1,0 +1,8 @@
+# Build artifacts
+.build/
+dist/
+
+# OS / editor
+Thumbs.db
+.DS_Store
+*.swp

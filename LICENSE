@@ -1,0 +1,11 @@
+                    GNU GENERAL PUBLIC LICENSE
+                       Version 2, June 1991
+
+This patch modifies OBS Studio (GPL-2.0-or-later). The patch itself is
+provided under the same license as OBS Studio.
+
+OBS Studio: https://github.com/obsproject/obs-studio
+Copyright (C) OBS Project contributors
+
+For the full GPL-2.0 license text, see:
+https://www.gnu.org/licenses/old-licenses/gpl-2.0.html

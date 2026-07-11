@@ -1,0 +1,186 @@
+﻿diff --git a/plugins/obs-ffmpeg/obs-ffmpeg-output.c b/plugins/obs-ffmpeg/obs-ffmpeg-output.c
+index 9615abee7..e7ed1ff46 100644
+--- a/plugins/obs-ffmpeg/obs-ffmpeg-output.c
++++ b/plugins/obs-ffmpeg/obs-ffmpeg-output.c
+@@ -439,6 +439,14 @@ static inline bool open_output_file(struct ffmpeg_data *data)
+ 
+ static void close_video(struct ffmpeg_data *data)
+ {
++	if (data->video_ctx) {
++		avcodec_send_frame(data->video_ctx, NULL);
++		AVPacket *pkt = av_packet_alloc();
++		while (pkt && avcodec_receive_packet(data->video_ctx, pkt) == 0)
++			av_packet_unref(pkt);
++		av_packet_free(&pkt);
++	}
++
+ 	avcodec_free_context(&data->video_ctx);
+ 	av_frame_unref(data->vframe);
+ 
+@@ -580,10 +588,13 @@ static void *ffmpeg_output_create(obs_data_t *settings, obs_output_t *output)
+ {
+ 	struct ffmpeg_output *data = bzalloc(sizeof(struct ffmpeg_output));
+ 	pthread_mutex_init_value(&data->write_mutex);
++	pthread_mutex_init_value(&data->encode_mutex);
+ 	data->output = output;
+ 
+ 	if (pthread_mutex_init(&data->write_mutex, NULL) != 0)
+ 		goto fail;
++	if (pthread_mutex_init(&data->encode_mutex, NULL) != 0)
++		goto fail;
+ 	if (os_event_init(&data->stop_event, OS_EVENT_TYPE_AUTO) != 0)
+ 		goto fail;
+ 	if (os_sem_init(&data->write_sem, 0) != 0)
+@@ -596,6 +607,7 @@ static void *ffmpeg_output_create(obs_data_t *settings, obs_output_t *output)
+ 
+ fail:
+ 	pthread_mutex_destroy(&data->write_mutex);
++	pthread_mutex_destroy(&data->encode_mutex);
+ 	os_event_destroy(data->stop_event);
+ 	bfree(data);
+ 	return NULL;
+@@ -615,6 +627,7 @@ static void ffmpeg_output_destroy(void *data)
+ 		ffmpeg_output_full_stop(output);
+ 
+ 		pthread_mutex_destroy(&output->write_mutex);
++		pthread_mutex_destroy(&output->encode_mutex);
+ 		os_sem_destroy(output->write_sem);
+ 		os_event_destroy(output->stop_event);
+ 		bfree(data);
+@@ -648,14 +661,21 @@ static void receive_video(void *param, struct video_data *frame)
+ 	struct ffmpeg_output *output = param;
+ 	struct ffmpeg_data *data = &output->ff_data;
+ 
+-	// codec doesn't support video or none configured
+-	if (!data->video)
+-		return;
+-
+-	AVCodecContext *context = data->video_ctx;
++	AVCodecContext *context;
+ 	AVPacket *packet = NULL;
+ 	int ret = 0, got_packet;
+ 
++	pthread_mutex_lock(&output->encode_mutex);
++
++	if (!output->active || stopping(output))
++		goto unlock;
++
++	// codec doesn't support video or none configured
++	if (!data->video || !data->initialized)
++		goto unlock;
++
++	context = data->video_ctx;
++
+ 	if (!output->video_start_ts)
+ 		output->video_start_ts = frame->timestamp;
+ 	if (!data->start_timestamp)
+@@ -668,7 +688,7 @@ static void receive_video(void *param, struct video_data *frame)
+ 		     "AVFrame: %s",
+ 		     av_err2str(ret));
+ 		//FIXME: stop the encode with an error
+-		return;
++		goto unlock;
+ 	}
+ 	if (!!data->swscale)
+ 		sws_scale(data->swscale, (const uint8_t *const *)frame->data, (const int *)frame->linesize, 0,
+@@ -720,6 +740,8 @@ static void receive_video(void *param, struct video_data *frame)
+ 
+ fail:
+ 	av_packet_free(&packet);
++unlock:
++	pthread_mutex_unlock(&output->encode_mutex);
+ }
+ 
+ static void encode_audio(struct ffmpeg_output *output, int idx, struct AVCodecContext *context, size_t block_size)
+@@ -804,13 +826,18 @@ static void receive_audio(void *param, size_t mix_idx, struct audio_data *frame)
+ 	struct audio_data in = *frame;
+ 	int track_order;
+ 
++	pthread_mutex_lock(&output->encode_mutex);
++
++	if (!output->active || stopping(output))
++		goto unlock;
++
+ 	// codec doesn't support audio or none configured
+-	if (!data->audio_infos)
+-		return;
++	if (!data->audio_infos || !data->initialized)
++		goto unlock;
+ 
+ 	/* check that the track was selected */
+ 	if ((data->audio_tracks & (1 << mix_idx)) == 0)
+-		return;
++		goto unlock;
+ 
+ 	/* get track order (first selected, etc ...) */
+ 	track_order = get_track_order(data->audio_tracks, mix_idx);
+@@ -818,7 +845,7 @@ static void receive_audio(void *param, size_t mix_idx, struct audio_data *frame)
+ 	AVCodecContext *context = data->audio_infos[track_order].ctx;
+ 
+ 	if (!data->start_timestamp && data->video)
+-		return;
++		goto unlock;
+ 
+ 	if (!output->audio_start_ts)
+ 		output->audio_start_ts = in.timestamp;
+@@ -835,6 +862,9 @@ static void receive_audio(void *param, size_t mix_idx, struct audio_data *frame)
+ 
+ 		encode_audio(output, track_order, context, data->audio_size);
+ 	}
++
++unlock:
++	pthread_mutex_unlock(&output->encode_mutex);
+ }
+ 
+ static uint64_t get_packet_sys_dts(struct ffmpeg_output *output, AVPacket *packet)
+@@ -1106,6 +1136,8 @@ static void ffmpeg_output_full_stop(void *data)
+ 	struct ffmpeg_output *output = data;
+ 
+ 	if (output->active) {
++		os_atomic_set_bool(&output->stopping, true);
++		output->active = false;
+ 		obs_output_end_data_capture(output->output);
+ 		ffmpeg_deactivate(output);
+ 	}
+@@ -1116,10 +1148,8 @@ static void ffmpeg_output_stop(void *data, uint64_t ts)
+ 	struct ffmpeg_output *output = data;
+ 
+ 	if (output->active) {
+-		if (ts > 0) {
++		if (ts > 0)
+ 			output->stop_ts = ts;
+-			os_atomic_set_bool(&output->stopping, true);
+-		}
+ 
+ 		ffmpeg_output_full_stop(output);
+ 	}
+@@ -1134,6 +1164,8 @@ static void ffmpeg_deactivate(struct ffmpeg_output *output)
+ 		output->write_thread_active = false;
+ 	}
+ 
++	pthread_mutex_lock(&output->encode_mutex);
++
+ 	pthread_mutex_lock(&output->write_mutex);
+ 
+ 	for (size_t i = 0; i < output->packets.num; i++)
+@@ -1143,6 +1175,8 @@ static void ffmpeg_deactivate(struct ffmpeg_output *output)
+ 	pthread_mutex_unlock(&output->write_mutex);
+ 
+ 	ffmpeg_data_free(&output->ff_data);
++
++	pthread_mutex_unlock(&output->encode_mutex);
+ }
+ 
+ static uint64_t ffmpeg_output_total_bytes(void *data)
+diff --git a/plugins/obs-ffmpeg/obs-ffmpeg-output.h b/plugins/obs-ffmpeg/obs-ffmpeg-output.h
+index 703a9b95d..bd4764144 100644
+--- a/plugins/obs-ffmpeg/obs-ffmpeg-output.h
++++ b/plugins/obs-ffmpeg/obs-ffmpeg-output.h
+@@ -105,6 +105,7 @@ struct ffmpeg_output {
+ 
+ 	bool write_thread_active;
+ 	pthread_mutex_t write_mutex;
++	pthread_mutex_t encode_mutex;
+ 	pthread_t write_thread;
+ 	os_sem_t *write_sem;
+ 	os_event_t *stop_event;
